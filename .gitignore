@@ -1,10 +1,7 @@
-# local state
-science_state.json
-
-# python
+# python related
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 
-# game cache
-data/
+# personal science and config JSON's
+/secrets/config_state.json
+/secrets/science_state.json

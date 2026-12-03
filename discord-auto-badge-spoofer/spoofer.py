@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-discord science spoofer - inflate the playtime and games-played badges.
+discord science spoofer (automatic version) - inflate the playtime and games-played badges.
 
 revere group, 2026. mit licensed (see LICENSE).
+automation additions by justxaviix (all credits for the original spoofer.py
+go to revere group).
 
 posts launch_game and running_game_heartbeat events to /api/v9/science, the same
-endpoint the real client uses to credit playtime. duration_tracked_ms isn't
-validated so any number goes straight through.
+endpoint the real client uses to credit playtime. Discord has patched this endpoint in
+November 2026. You only recieve 24 hours/day through using this script.
 
 run:
-    python spoofer.py
+    python config.py
 
 auth bits:
-    token            your account token, entered on first run           [saved]
-    cookie           cf_clearance, pasted by hand via menu option 3     [saved]
-    fingerprint      optional, only for the games-played count          [saved]
+    token            your account token, fetched from config.py via (config_state.json) [saved]
+    cookie           cf_clearance, pasted by hand on every run in spoofer.py  [saved]
     analytics_token  fetched from GET /users/@me?with_analytics_token=true, cached
     super_props      from cordapi.dolfi.es (fallback: local)            [per run]
     heartbeat/launch random uuids, fresh every run                      [per run]
@@ -48,7 +49,7 @@ for stream in (sys.stdout, sys.stderr):
 # paths
 ROOT = Path(__file__).resolve().parent
 GAMES_FILE = ROOT.parent / "data" / "games.json"     # full game list, downloaded if absent
-STATE_FILE = ROOT / "science_state.json"             # token, cookie, cached auth
+STATE_FILE = ROOT.parent / "secrets" / "science_state.json"             # token, cookie, cached auth
 
 ME_URL = "https://discord.com/api/v9/users/@me?with_analytics_token=true"
 SCIENCE_URL = "https://discord.com/api/v9/science"
@@ -76,163 +77,18 @@ USER_AGENT = (
     "Electron/42.7.1 Safari/537.36"
 )
 
-
 def _user_id_from_token(token: str) -> str:
     # discord tokens start with base64(user_id) before the first dot
     try:
         first = token.split(".", 1)[0]
         pad = "=" * (-len(first) % 4)
-        return base64.b64decode(first + pad).decode("utf-8")
+        # Modified the return to urlsafe to prevent binascii errors:
+        return base64.urlsafe_b64decode(first + pad).decode("utf-8")
     except Exception:
         return ""
 
-
-# powershell that reproduces discord's executable_fingerprint. it collects pe metadata
-# (file size, TimeDateStamp, SizeOfImage, header/section-table hashes, signing cert),
-# binds it to your machine guid + user id, and xor-obfuscates the result.
-# reverse-engineered by dolfies:
-# https://gist.github.com/dolfies/d442777ab8354e18c1a3827e27f85c3a
-_FINGERPRINT_PS1 = r'''
-param(
-  [int]$ProcessId = 0,
-  [string]$Path,
-  [Parameter(Mandatory = $true)][string]$UserId
-)
-
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-
-public static class CertPubKeyHash {
-  const uint X509_ASN_ENCODING = 0x00000001;
-  const uint PKCS_7_ASN_ENCODING = 0x00010000;
-  const uint CALG_SHA_256 = 0x0000800C;
-
-  [StructLayout(LayoutKind.Sequential)] struct Blob { public uint cbData; public IntPtr pbData; }
-  [StructLayout(LayoutKind.Sequential)] struct AlgId { public IntPtr pszObjId; public Blob Parameters; }
-  [StructLayout(LayoutKind.Sequential)] struct BitBlob { public uint cbData; public IntPtr pbData; public uint cUnusedBits; }
-  [StructLayout(LayoutKind.Sequential)] struct PubKeyInfo { public AlgId Algorithm; public BitBlob PublicKey; }
-  [StructLayout(LayoutKind.Sequential)] struct FileTime { public uint Low; public uint High; }
-  [StructLayout(LayoutKind.Sequential)]
-  struct CertInfo {
-    public uint Version; public Blob SerialNumber; public AlgId SignatureAlgorithm; public Blob Issuer;
-    public FileTime NotBefore; public FileTime NotAfter; public Blob Subject;
-    public PubKeyInfo SubjectPublicKeyInfo; public BitBlob IssuerUniqueId; public BitBlob SubjectUniqueId;
-    public uint ExtensionCount; public IntPtr Extensions;
-  }
-  [StructLayout(LayoutKind.Sequential)]
-  struct CertContext {
-    public uint EncodingType; public IntPtr Encoded; public uint EncodedSize;
-    public IntPtr CertInfo; public IntPtr Store;
-  }
-
-  [DllImport("crypt32.dll", SetLastError = true)]
-  static extern bool CryptHashPublicKeyInfo(
-    IntPtr provider, uint algid, uint flags, uint encoding, ref PubKeyInfo info, byte[] hash, ref uint hashSize);
-
-  public static byte[] Hash(IntPtr certContext) {
-    var ctx = Marshal.PtrToStructure<CertContext>(certContext);
-    var info = Marshal.PtrToStructure<CertInfo>(ctx.CertInfo);
-    var hash = new byte[32];
-    uint hashSize = 32;
-    if (!CryptHashPublicKeyInfo(IntPtr.Zero, CALG_SHA_256, 0, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, ref info.SubjectPublicKeyInfo, hash, ref hashSize) || hashSize != 32)
-      throw new InvalidOperationException("CryptHashPublicKeyInfo failed");
-    return hash;
-  }
-}
-"@
-
-if (!$Path) {
-  if (!$ProcessId) { throw "Pass -Path <exe> or -ProcessId <pid>." }
-  $Path = (Get-Process -Id $ProcessId).Path
-}
-if (!$Path) { throw "Could not resolve executable path." }
-
-$fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-try {
-  $fileSize = [UInt64]$fs.Length
-  $readSize = [int][Math]::Min($fs.Length, 0x10000)
-  $buf = [byte[]]::new($readSize)
-  $read = $fs.Read($buf, 0, $readSize)
-  if ($read -lt 0x40) { throw "File prefix is too small." }
-  if ($read -ne $readSize) { [Array]::Resize([ref]$buf, $read) }
-} finally {
-  $fs.Dispose()
-}
-
-if ([BitConverter]::ToUInt16($buf, 0) -ne 0x5A4D) { throw "Not an MZ executable." }
-$pe = [BitConverter]::ToInt32($buf, 0x3C)
-if ($pe -lt 0 -or [BitConverter]::ToUInt32($buf, $pe) -ne 0x4550) { throw "Not a PE executable." }
-
-$fh = $pe + 4
-$sections = [BitConverter]::ToUInt16($buf, $fh + 2)
-$timestamp = [BitConverter]::ToUInt32($buf, $fh + 4)
-$optSize = [BitConverter]::ToUInt16($buf, $fh + 16)
-$opt = $fh + 20
-$isPe32Plus = [BitConverter]::ToUInt16($buf, $opt) -eq 0x20B
-if (!$isPe32Plus) { throw "Discord only fingerprints PE32+." }
-$sizeOfImage = [BitConverter]::ToUInt32($buf, $opt + 56)
-
-$sectionTable = $opt + $optSize
-$sha256 = [Security.Cryptography.SHA256]::Create()
-$headerHash = $sha256.ComputeHash([byte[]]$buf[0..($sectionTable - 1)])
-$sectionHash = $sha256.ComputeHash([byte[]]$buf[$sectionTable..($sectionTable + $sections * 40 - 1)])
-
-$machineGuid = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Cryptography" -Name MachineGuid).MachineGuid
-$machineUserHash = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($machineGuid + $UserId))
-
-$sig = Get-AuthenticodeSignature -LiteralPath $Path
-$signed = $sig.Status -eq "Valid" -and $sig.SignerCertificate
-if ($signed) {
-  $name = $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-  $certHash = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($name) + [CertPubKeyHash]::Hash($sig.SignerCertificate.Handle))
-} else {
-  $certHash = [byte[]]::new(32)
-}
-
-$flags = 0
-if ($signed) { $flags += 1 }
-if ($isPe32Plus) { $flags += 2 }
-
-$out = [byte[]](@(1, [byte]$flags) +
-  [BitConverter]::GetBytes($fileSize) +
-  [BitConverter]::GetBytes($timestamp) +
-  [BitConverter]::GetBytes($sizeOfImage) +
-  $headerHash + $machineUserHash + $sectionHash + $certHash)
-
-$key = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($UserId + "https://discord.com/careers"))
-for ($i = 1; $i -lt $out.Length; $i++) {
-  $out[$i] = $out[$i] -bxor $key[($i - 1) -band 31]
-}
-
-[Convert]::ToBase64String($out)
-'''
-
-
-def generate_fingerprint(user_id: str, path: str = "", pid: int = 0) -> str:
-    """run the powershell generator and return the base64 executable_fingerprint."""
-    if os.name != "nt":
-        raise RuntimeError("fingerprint generation is windows-only")
-    script = Path(tempfile.gettempdir()) / f"disc_fp_{uuid.uuid4().hex}.ps1"
-    script.write_text(_FINGERPRINT_PS1, encoding="utf-8")
-    try:
-        args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                "-File", str(script), "-UserId", user_id]
-        args += (["-ProcessId", str(pid)] if pid else ["-Path", path])
-        result = subprocess.run(args, capture_output=True, text=True, timeout=60)
-    finally:
-        try:
-            script.unlink()
-        except OSError:
-            pass
-    if result.returncode != 0:
-        lines = (result.stderr or result.stdout or "").strip().splitlines()
-        raise RuntimeError(lines[-1] if lines else "powershell failed")
-    out = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if not out:
-        raise RuntimeError("generator produced no output")
-    return out[-1]
-
+# Fingerprint related code is removed for the sake of clealiness. It was not needed ->
+# Proven to be not needed ->
 
 class Console:
     """colored console output."""
@@ -754,13 +610,9 @@ class App:
         C.ok("games", f"{C.ORANGE}{len(self.games)}{C.WHITE} loaded")
         time.sleep(0.5)
 
-        # step 4: fingerprint warning
-        if not self.state.fingerprint:
-            print()
-            C.warn("fingerprint", "not set · script may not credit the badges")
-            time.sleep(0.5)
+        # Removed the original Step 4 warning about fingerprints - this will lower confusion.
 
-        # step 5: auth
+        # step 4: auth
         print()
         C.info("validating auth...")
         self._new_session()  # fresh client identity for this run
@@ -773,7 +625,14 @@ class App:
         time.sleep(0.5)
 
         print()
-        self.menu()
+
+        # We replaced the old menu() function call as this is supposed to be automated ->
+        # Placed the claim_games() function here with preset values of len(self.games) and 0.472 (~1700s)/game ->
+        # These are tested values that gain +24h/d | refresh auth is handled autonomosly via config.py deleting the JSON ->
+        # fingerprint can be dropped | it was irrelevant and a test-based feature ->
+        # max games because its not possible to get 5000+ hours anymore under that value spoofwise ->
+
+        self.claim_games()
 
     def _new_session(self) -> None:
         self.session = Session.new()
@@ -791,37 +650,13 @@ class App:
             time.sleep(1.5)
 
     def _prompt_cookie(self) -> None:
-        self.console.info("paste your cf_clearance cookie header")
+        self.console.info("paste your full cookie header (found via web browser devtools > network > api request > cookie)")
         entered = input(f"  {self.console.GREY}cookie:{self.console.RESET} ").strip()
         if entered:
             self.state.cookie = entered
             self.state.save()
             self.console.ok("cookie", "saved")
             time.sleep(1.5)
-
-    def _refresh(self) -> None:
-        self.console.info("update cookie? [y/n]")
-        choice = input(f"  {self.console.GREY}›{self.console.RESET} ").strip().lower()
-        if choice in ("y", "yes"):
-            self.console.info("paste a fresh cookie header")
-            entered = input(f"  {self.console.GREY}cookie:{self.console.RESET} ").strip()
-            if entered:
-                self.state.cookie = entered
-                self.console.ok("cookie", "updated")
-            else:
-                self.console.info("cookie unchanged")
-
-        self.console.info("refreshing analytics token...")
-        try:
-            self.state.fetched_at = 0          # force a refetch
-            ensure_token(self.state, self.session.super_props)
-        except Exception as exc:
-            self.console.err("auth", str(exc))
-            return
-        self._new_session()
-        self.state.save()
-        self.console.ok("auth", "refreshed")
-        time.sleep(1.5)
 
     def _require_ready(self) -> bool:
         if not self.state.has_cookie:
@@ -836,7 +671,7 @@ class App:
             self._new_session()
         return bool(self.state.analytics_token)
 
-    # modules
+    # games module [only one module as one was dropped and one is handled via config.py]:
 
     def claim_games(self) -> None:
         """claim playtime on selected games. prompts for count and hours."""
@@ -846,22 +681,11 @@ class App:
         print()
         C.info(f"loaded {C.GREEN}{len(self.games)}{C.WHITE} games available")
 
-        # prompt for game count
-        raw_count = input(f"  {C.GREY}how many games? [all]:{C.RESET} ").strip()
-        try:
-            count = int(raw_count) if raw_count else len(self.games)
-        except ValueError:
-            C.err("input", "invalid count")
-            return
-        count = min(count, len(self.games))
+        # game count auto-input:
+        count = len(self.games) # ~10648 games
 
-        # prompt for hours
-        raw_hours = input(f"  {C.GREY}hours per game? [1]:{C.RESET} ").strip()
-        try:
-            hours = float(raw_hours) if raw_hours else 1.0
-        except ValueError:
-            C.err("input", "invalid hours")
-            return
+        # hour count auto-input:
+        hours = float(0.472) # ~1700s/game
 
         # select games: prefer unused, rotate through used if necessary
         selected = self._select_games(count)
@@ -890,8 +714,14 @@ class App:
         self.state.save()
 
         C.rule()
-        input(f"  {C.ORANGE}›{C.RESET} press enter to continue")
+        for remaining in range(10, -1, -1):
+            msg = f"  {C.ORANGE}›{C.RESET} Exiting spoofer.py and returning to config.py in {C.ORANGE}{remaining}{C.RESET} seconds..."
+            print(f"\x1b[2K\r  {C._stamp()} {C.GREY}·{C.RESET} {C.WHITE}{msg}{C.RESET}", end="", flush=True)
+            if remaining > 0:
+                time.sleep(1)
+        print()
         C.rule()
+        sys.exit(0) # -> automatically hand back to config.py after countdown
 
     def _select_games(self, count: int) -> list[Game]:
         """select N games, preferring unused ones and rotating through used to avoid repeats."""
@@ -916,73 +746,6 @@ class App:
         # map back to Game objects
         id_map = {g.id: g for g in self.games}
         return [id_map[gid] for gid in selected_ids if gid in id_map]
-
-    # menu
-
-    def set_fingerprint(self) -> None:
-        C = self.console
-        uid = _user_id_from_token(self.state.token)
-        if not uid:
-            C.err("fingerprint", "no valid token · set one first")
-            time.sleep(1.5)
-            return
-        if os.name != "nt":
-            C.err("fingerprint", "windows-only feature")
-            time.sleep(1.5)
-            return
-        C.info("generate an executable_fingerprint tied to this account + machine")
-        C.info(f"account: {C.ORANGE}{uid}{C.RESET}")
-        C.info("point it at a game's .exe (or a running game's pid)")
-        entered = input(f"  {C.GREY}exe path or pid:{C.RESET} ").strip().strip('"')
-        if not entered:
-            C.info("cancelled")
-            time.sleep(1)
-            return
-        pid = int(entered) if entered.isdigit() else 0
-        path = "" if pid else entered
-        if path and not Path(path).exists():
-            C.err("fingerprint", f"file not found: {path}")
-            time.sleep(1.5)
-            return
-        C.info("generating...")
-        try:
-            fp = generate_fingerprint(uid, path=path, pid=pid)
-        except Exception as exc:
-            C.err("fingerprint", str(exc))
-            time.sleep(2)
-            return
-        self.state.fingerprint = fp
-        self.state.save()
-        C.ok("fingerprint", f"set ({len(fp)} chars) · saved to {STATE_FILE.name}")
-        time.sleep(1.5)
-
-    def menu(self) -> None:
-        C = self.console
-        while True:
-            C.clear()
-            C.banner()
-            print()
-            # show stats
-            C.info(f"loaded {C.ORANGE}{len(self.games)}{C.WHITE} games")
-            C.info(f"claimed {C.ORANGE}{self.state.total_games_claimed}{C.WHITE} games · {C.ORANGE}{self.state.total_hours_claimed:,.0f}h{C.WHITE} total")
-            C.rule()
-            C.info(f"{C.ORANGE}1{C.RESET} · claim games")
-            C.info(f"{C.ORANGE}2{C.RESET} · refresh auth")
-            C.info(f"{C.ORANGE}3{C.RESET} · set fingerprint")
-            C.info(f"{C.ORANGE}4{C.RESET} · exit")
-            C.rule()
-            choice = input(f"  {C.ORANGE}›{C.RESET} ").strip()
-            print()
-            if choice == "1":
-                self.claim_games()
-            elif choice == "2":
-                self._refresh()
-            elif choice == "3":
-                self.set_fingerprint()
-            elif choice in ("4", ""):
-                break
-            else:
-                C.warn("input", "invalid option")
 
 
 def main() -> None:

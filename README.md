@@ -2,7 +2,7 @@
 
 an automated version of the original discord-badge-spoofer by revere group - inflates your discord profile badges.
 
-currently only supports **windows 10/11** - **linux and macos** support coming in later updates.
+currently only supports **windows 10/11 (using task scheduler)** - **linux and macos** support coming in later updates.
 
 please note: this is **not an original or new version of the project made by revere group** - this is an **independantly modified and simplified version and all credits go to revere group for their findings/original repository.**
 

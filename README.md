@@ -29,8 +29,6 @@ no dependencies - pure python stdlib (needs python 3.10+) - download python: htt
 
 3. you also need a cookie (`cf_clearance`). on every run it'll ask for one. grab the full `cookie` header from any `/science` request in devtools (network tab). it gets saved to `science_state.json`.
 
-5. 
-
 ## how auth works
 
 - `token` - your account token, entered on first run, saved to `config_state.json` and passed later to `science_state.json` per run
